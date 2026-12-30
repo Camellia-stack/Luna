@@ -1,5 +1,7 @@
 # Luna
 
+![iOS](https://img.shields.io/badge/iOS-26.5%2B-blue) ![SwiftUI](https://img.shields.io/badge/SwiftUI-Liquid%20Glass-orange) ![Version](https://img.shields.io/badge/version-1.0-green)
+
 Luna — iOS 签名与续签工具。
 
 版本 1.0（build 1）。
