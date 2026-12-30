@@ -17,8 +17,9 @@ struct SourcesView: View {
     @State private var showAddSheet = false
     @State private var didLoad = false
 
-    /// 4.8：不预置任何应用源（Li 定），源全由用户自己添加。
-    /// 旧版种入的三个预置源地址，升级时一次性清掉（用户自己加的同址源也会被清，属已知取舍）。
+    /// 只内置 Luna 自有源一个（更新新版本用，续签不靠源），
+    /// 其余源全由用户自己添加。旧版种入的三个预置源地址，
+    /// 升级时一次性清掉（用户自己加的同址源也会被清，属已知取舍）。
     private static let legacyPresetURLs: Set<String> = [
         "https://raw.githubusercontent.com/Camellia-stack/CamelliaReleases/main/source.json",
         "https://apps.sidestore.io/",
@@ -192,24 +193,36 @@ struct SourcesView: View {
         }
         if !UserDefaults.standard.bool(forKey: "appSourcesNoPresetsV3") {
             // 4.8：清掉旧版预置的三个源，用户自己加的保留；之后不再种入。
-            sources = saved.filter { !Self.legacyPresetURLs.contains($0.url.absoluteString) }
+            saved = saved.filter { !Self.legacyPresetURLs.contains($0.url.absoluteString) }
             UserDefaults.standard.set(true, forKey: "appSourcesNoPresetsV3")
             UserDefaults.standard.set(true, forKey: "appSourcesSeededV2")
-            saveSources()
-        } else {
-            sources = saved
         }
+        // 1.1 去重合并：用户手动加过的 Luna 源与内置源是同一个，只留内置的；
+        // 其余源按归一化地址去重（大小写/尾斜杠差异不算两个源）。
+        var seen: Set<String> = [AppSource.normalizedKey(AppSource.lunaBuiltInURL)]
+        var userSources: [AppSource] = []
+        for source in saved {
+            let key = AppSource.normalizedKey(source.url)
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            userSources.append(source)
+        }
+        sources = [AppSource.lunaBuiltIn] + userSources
+        saveSources()
     }
 
     private func saveSources() {
-        if let data = try? JSONEncoder().encode(sources) {
+        // 内置源不落盘：每次打开现拼在最前面，删不掉也不会存出两份。
+        let userSources = sources.filter { !$0.isBuiltIn }
+        if let data = try? JSONEncoder().encode(userSources) {
             UserDefaults.standard.set(data, forKey: "appSources")
         }
     }
 
-    /// 返回 false 表示已存在同地址源（sheet 里提示）
+    /// 返回 false 表示已存在同地址源（sheet 里提示；含内置 Luna 源）
     private func addSource(url: URL) -> Bool {
-        guard !sources.contains(where: { $0.id == url.absoluteString }) else { return false }
+        let key = AppSource.normalizedKey(url)
+        guard !sources.contains(where: { AppSource.normalizedKey($0.url) == key }) else { return false }
         let source = AppSource(name: url.host ?? "应用源", url: url)
         sources.append(source)
         saveSources()
@@ -218,6 +231,8 @@ struct SourcesView: View {
     }
 
     private func removeSource(_ source: AppSource) {
+        // 1.1：内置 Luna 自有源不可移除
+        guard !source.isBuiltIn else { return }
         path.removeAll()
         sources.removeAll { $0.id == source.id }
         appsBySource[source.id] = nil
@@ -368,25 +383,22 @@ private struct SourceDetailView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 12) {
-                Button {
-                    onRefresh()
-                } label: {
-                    if isRefreshing {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                    } else {
-                        Label("刷新源", systemImage: "arrow.clockwise")
-                            .font(.body.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                    }
+            // 1.1：内置 Luna 自有源没有「移除此源」，只留刷新 + 说明
+            if source.isBuiltIn {
+                VStack(spacing: 8) {
+                    refreshButton
+                    Text("Luna 自有源已内置，有新版时在这里更新，不能移除。续签在主页点续签即可，不用下载。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .foregroundStyle(.primary)
-                .background(Color(.secondarySystemGroupedBackground),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .disabled(isRefreshing)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+                .background(Color(.systemGroupedBackground).opacity(0.9))
+            } else {
+            HStack(spacing: 12) {
+                refreshButton
 
                 Button {
                     showRemoveConfirm = true
@@ -404,6 +416,7 @@ private struct SourceDetailView: View {
             .padding(.top, 8)
             .padding(.bottom, 12)
             .background(Color(.systemGroupedBackground).opacity(0.9))
+            }
         }
         .alert("删除该应用源？", isPresented: $showRemoveConfirm) {
             Button("取消", role: .cancel) {}
@@ -411,6 +424,27 @@ private struct SourceDetailView: View {
         } message: {
             Text("已安装的应用不受影响。")
         }
+    }
+
+    private var refreshButton: some View {
+        Button {
+            onRefresh()
+        } label: {
+            if isRefreshing {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+            } else {
+                Label("刷新源", systemImage: "arrow.clockwise")
+                    .font(.body.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+            }
+        }
+        .foregroundStyle(.primary)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .disabled(isRefreshing)
     }
 
     private var headerCard: some View {
@@ -512,10 +546,20 @@ private struct SourceDetailView: View {
 
     /// 已装判定：bundleID 相同，或带团队后缀（别人/自己签的都算装了）；
     /// 已装版本比源里旧 → 更新，一样或更新 → 已安装。
+    /// 1.2：源只管更新新版本，续签走主页只换描述文件，不在源里
+    /// 下载重签。Luna 同版本显示已安装，有新版显示更新覆盖自己。
     private func installState(_ app: SourceApp) -> InstallState {
-        guard let installed = state.installedApps.first(where: {
-            $0.bundleID == app.bundleID || $0.bundleID.hasPrefix(app.bundleID + ".")
-        }) else { return .install }
+        if LunaIdentity.isLuna(app.bundleID) {
+            let running = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+            if !app.version.isEmpty, !running.isEmpty,
+               running.compare(app.version, options: .numeric) == .orderedAscending {
+                return .update
+            }
+            return .installed
+        }
+        let installed = state.installedApps.first(where: { $0.bundleID == app.bundleID })
+            ?? state.installedApps.first(where: { $0.bundleID.hasPrefix(app.bundleID + ".") })
+        guard let installed else { return .install }
         if !app.version.isEmpty, !installed.version.isEmpty,
            installed.version.compare(app.version, options: .numeric) == .orderedAscending {
             return .update

@@ -1,14 +1,15 @@
 # Luna
 
-![iOS](https://img.shields.io/badge/iOS-26.5%2B-blue) ![SwiftUI](https://img.shields.io/badge/SwiftUI-Liquid%20Glass-orange) ![Version](https://img.shields.io/badge/version-1.0-green)
+为自己做的 iOS 签名 / 续签工具：直连免 Wi-Fi 续签、导入 IPA、应用源、证书互通、JIT 与插件注入。
 
-iOS 签名与续签工具：直连免 Wi-Fi 续签、导入 IPA、应用源、证书互通、JIT 与插件注入。
+版本 1.0（build 1）。
 
 ## 功能
 
 - 直连续签：不依赖同一 Wi-Fi，也可选择 WireGuard / Shadowrocket / ClashMi / LocalDevVPN 回环
 - 多账号：添加、切换 Apple ID，签名名额按账号分开
 - IPA 导入与应用源：导入本地 IPA，或添加应用源安装；下载带进度、状态检查与断点续传
+- Luna 自有源内置：打开应用源就有 Luna，用于更新新版本；续签只更换描述文件，不用先导入自己的 IPA，也不会另装出第二个 Luna
 - 签名前自定义：改显示名称、换图标，续签时自动套用
 - 扩展处理：带扩展的应用可选择保留或移除扩展
 - 停用保数据：腾出签名名额时备份应用数据，激活时恢复

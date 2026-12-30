@@ -47,6 +47,20 @@ struct SourceApp: Identifiable, Hashable {
     var sizeBytes: Int64? = nil
 }
 
+/// Luna 自身身份：源里/ IPA 里是基础包名 com.luna.signer，
+/// 实际装到手机上可能带团队后缀。凡是基础包名或其后缀变体，
+/// 都认作同一个 Luna——自签必须覆盖正在运行的这个，绝不生成第二个。
+enum LunaIdentity {
+    static let baseBundleID = "com.luna.signer"
+    static var runningBundleID: String { Bundle.main.bundleIdentifier ?? baseBundleID }
+    static func isLuna(_ bundleID: String) -> Bool {
+        bundleID == baseBundleID || bundleID.hasPrefix(baseBundleID + ".")
+    }
+    static func isRunningLuna(_ bundleID: String) -> Bool {
+        bundleID == runningBundleID
+    }
+}
+
 struct AppSource: Identifiable, Codable, Hashable {
     var id: String { url.absoluteString }
     let name: String
@@ -59,6 +73,23 @@ struct AppSource: Identifiable, Codable, Hashable {
     var displayDomain: String? = nil
 
     var domain: String { displayDomain ?? url.host ?? url.absoluteString }
+
+    /// 1.1：Luna 自有源内置（像 SideStore 那样打开就有），
+    /// 置顶、不可移除；用户手动加的同址源与它合并成一个，不重复出现。
+    static let lunaBuiltInURL = URL(string: "https://raw.githubusercontent.com/Camellia-stack/Luna/main/source.json")!
+    static var lunaBuiltIn: AppSource {
+        AppSource(name: "Luna", url: lunaBuiltInURL, badge: "自有源",
+                  displayDomain: "github.com/Camellia-stack/Luna")
+    }
+    var isBuiltIn: Bool { Self.normalizedKey(url) == Self.normalizedKey(Self.lunaBuiltInURL) }
+
+    /// 地址归一化键：大小写/尾斜杠/http 与 https 差异都算同一个源，去重用。
+    static func normalizedKey(_ url: URL) -> String {
+        var text = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if text.hasPrefix("http://") { text = "https://" + String(text.dropFirst(7)) }
+        while text.hasSuffix("/") { text.removeLast() }
+        return text
+    }
 }
 
 enum LunaError: LocalizedError {

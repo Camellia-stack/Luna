@@ -861,8 +861,13 @@ enum DeviceService {
             apps[i].profileExpiration = hit?.expiration
             apps[i].profileCreation = hit?.creation
         }
+        // Luna 自己的到期日取「手机已装描述文件」与「包内嵌
+        // 描述文件」两者较晚者。只换描述文件续签把新证装进系统
+        // 描述文件库，不改包内嵌的那张旧证；旧版无条件用内嵌旧证
+        // 覆盖，续签后仍显示旧日期（剩 5 天不变，Li 12-30 遇到）。
         if let own = ownProfileDates(),
-           let idx = apps.firstIndex(where: { $0.bundleID == Bundle.main.bundleIdentifier }) {
+           let idx = apps.firstIndex(where: { $0.bundleID == Bundle.main.bundleIdentifier }),
+           apps[idx].profileExpiration == nil || own.expiration > apps[idx].profileExpiration! {
             apps[idx].profileExpiration = own.expiration
             apps[idx].profileCreation = own.creation
         }
@@ -931,6 +936,66 @@ enum DeviceService {
         }
         DiagLog.ok("描述文件到期", "\(result.count) 份")
         return result
+    }
+
+    /// 1.2 只换描述文件续签：把新描述文件装进手机（misagent Install），
+    /// 应用本体一个字节不动。重复装同一份无害，隧道重试整批重装也安全。
+    static func installProfiles(_ datas: [Data]) async throws {
+        try await onDeviceQueue(owner: "安装描述文件") {
+            try withTunnel { tunnel in
+                var client: OpaquePointer?
+                let handles = try tunnel.clonedHandles()
+                defer { adapter_free(handles.adapter); rsd_handshake_free(handles.handshake) }
+                try check(misagent_connect_rsd(handles.adapter, handles.handshake, &client),
+                          step: "RSD misagent 连接")
+                guard let client else { throw LunaError.message("创建 misagent 失败") }
+                defer { misagent_client_free(client) }
+                for data in datas {
+                    try data.withUnsafeBytes { raw in
+                        try check(misagent_install(client,
+                                                   raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                                   data.count),
+                                  step: "misagent 安装描述文件")
+                    }
+                }
+            }
+            DiagLog.ok("描述文件已安装", "\(datas.count) 份")
+        }
+    }
+
+    /// 读手机上某应用当前描述文件的原始数据（证书比对用），没有返回 nil。
+    static func installedProfileData(bundleID: String) async throws -> Data? {
+        try await onDeviceQueue(owner: "读取描述文件") {
+            try withTunnel { tunnel -> Data? in
+                var client: OpaquePointer?
+                let handles = try tunnel.clonedHandles()
+                defer { adapter_free(handles.adapter); rsd_handshake_free(handles.handshake) }
+                try check(misagent_connect_rsd(handles.adapter, handles.handshake, &client),
+                          step: "RSD misagent 连接")
+                guard let client else { return nil }
+                defer { misagent_client_free(client) }
+                var profiles: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?
+                var lens: UnsafeMutablePointer<Int>?
+                var count: Int = 0
+                try check(misagent_copy_all(client, &profiles, &lens, &count),
+                          step: "misagent CopyAll")
+                defer { misagent_free_profiles(profiles, lens, count) }
+                guard let profiles, let lens else { return nil }
+                var best: (data: Data, exp: Date)?
+                for i in 0..<count {
+                    guard let pointer = profiles[i] else { continue }
+                    let data = Data(bytes: pointer, count: Int(lens[i]))
+                    guard let dict = parseMobileProvision(data),
+                          let exp = dict["ExpirationDate"] as? Date,
+                          let ent = dict["Entitlements"] as? [String: Any],
+                          let appID = ent["application-identifier"] as? String else { continue }
+                    let bid = appID.split(separator: ".", maxSplits: 1).last.map(String.init) ?? appID
+                    guard bid == bundleID else { continue }
+                    if best == nil || exp > best!.exp { best = (data, exp) }
+                }
+                return best?.data
+            }
+        }
     }
 
     private static func ownProfileDates() -> (expiration: Date, creation: Date?)? {

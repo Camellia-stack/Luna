@@ -235,7 +235,7 @@ struct MyAppsView: View {
     /// 「12月30日 16:34 到期 · 剩 1 天」
     private func expiryLine(_ app: InstalledApp) -> String {
         guard let exp = app.profileExpiration, let days = app.remainingDays else {
-            return app.hasCachedIPA ? "到期时间未知" : "未缓存 IPA，导入一次后可续签"
+            return app.hasCachedIPA ? "到期时间未知" : (LunaIdentity.isRunningLuna(app.bundleID) ? "点续签从内置源下载" : "未缓存 IPA，导入一次后可续签")
         }
         let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "M月d日 HH:mm"
         let when = f.string(from: exp)

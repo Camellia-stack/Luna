@@ -787,11 +787,29 @@ final class AppState {
                     apps[i].sizeBytes = SigningService.cachedIPASize(bundleID: hit)
                 }
             }
+            // 1.1 主页去重：手机上若已有两个 Luna（旧版自签另装出的），
+            // 主页只留正在运行的这个，另一个不显示、不参与一键续签；
+            // 不自动卸载它，用户可在桌面长按删掉多余的那个。
+            var seenBundleIDs: Set<String> = []
+            apps = apps.filter { app in
+                guard seenBundleIDs.insert(app.bundleID).inserted else { return false }
+                return true
+            }
+            for i in apps.indices where LunaIdentity.isLuna(apps[i].bundleID)
+                && !LunaIdentity.isRunningLuna(apps[i].bundleID) {
+                if apps[i].isManagedByLuna {
+                    DiagLog.step("主页去重", "多余的 Luna 副本 \(apps[i].bundleID) 不在主页显示，可在桌面长按删除")
+                }
+                apps[i].isManagedByLuna = false
+            }
             // 4.3 列表消失补全：本次读到的列表缺了旧列表里的管理应用
             // （部分读取失败），把缺的旧条目合并保留，不让它凭空消失。
             // 真卸载走 deleteApp 会先从旧列表移除，不会被合并回来。
             let newIDs = Set(apps.map(\.bundleID))
-            let missing = installedApps.filter { $0.isManagedByLuna && !newIDs.contains($0.bundleID) }
+            let missing = installedApps.filter {
+                $0.isManagedByLuna && !newIDs.contains($0.bundleID)
+                    && !(LunaIdentity.isLuna($0.bundleID) && !LunaIdentity.isRunningLuna($0.bundleID))
+            }
             if !missing.isEmpty {
                 DiagLog.fail("读应用列表", "本次缺 \(missing.count) 个管理应用，保留旧条目：\(missing.map(\.name).joined(separator: "、"))")
                 apps.append(contentsOf: missing)
@@ -812,43 +830,82 @@ final class AppState {
         }
     }
 
-    /// 续签一个应用（需要本地缓存 IPA）。
+    /// 续签一个应用。1.2 起先走只换描述文件（不下载 IPA、不重签、
+    /// 不重装，Luna 续自己也不用先导入）；走不通（别的账号签的、
+    /// 证书已换）才回退缓存 IPA 整包重签。插件注入/移除必须重签，
+    /// 传了 pluginURLs 直接走重签。
     /// notifyResult=false 时不发单条通知（一键续签逐个调用时用，
     /// 最后只发一条汇总，避免 N 个应用 N+1 条通知，5.6）。
     @discardableResult
     func refresh(app: InstalledApp, pluginURLs: [URL]? = nil, notifyResult: Bool = true) async -> Bool {
         guard let session, let team else { errorMessage = "先登录 Apple ID"; return false }
-        // 改过包名的应用：缓存按原包名存，设备上是原包名.团队号，前缀匹配找回
-        let ipa = SigningService.cachedIPA(bundleID: app.bundleID)
-            ?? SigningService.cachedBundleIDs().first { app.bundleID.hasPrefix($0 + ".") }
-                .flatMap { SigningService.cachedIPA(bundleID: $0) }
-        guard let ipa else {
-            errorMessage = "\(app.name) 还没有缓存 IPA，先导入一次它的 IPA 才能续签"
-            pendingFailureRings.insert(app.bundleID)
-            return false
-        }
         // 4.3 环判定：开始前清旧错误，结果只看流水线返回值，
         // 不再靠 errorMessage==nil 猜（旧错误残留会误红、取消会误绿）。
         errorMessage = nil; errorDetail = nil
         renewingBundleID = app.bundleID; renewFraction = 0; renewResult[app.bundleID] = nil
-        let ok = await signAndInstall(ipaURL: ipa, session: session, team: team, pluginURLs: pluginURLs)
-        renewingBundleID = nil
-        if ok {
-            renewResult[app.bundleID] = true
-            if notifyResult {
-                NotificationService.renewalResult(appName: app.name, success: true, detail: nil)
+        defer { renewingBundleID = nil }
+
+        func finish(_ ok: Bool, expiry: Date? = nil) -> Bool {
+            if ok {
+                renewResult[app.bundleID] = true
+                if notifyResult {
+                    NotificationService.renewalResult(appName: app.name, success: true, detail: nil, expiry: expiry)
+                }
+            } else if errorMessage != nil {
+                if notifyResult {
+                    NotificationService.renewalResult(appName: app.name, success: false, detail: errorMessage)
+                }
+                // 失败弹窗还在/将弹：先弹窗，关了再红环
+                pendingFailureRings.insert(app.bundleID)
+            } else {
+                // 用户取消：不标红
+                renewResult[app.bundleID] = nil
             }
-        } else if errorMessage != nil {
-            if notifyResult {
-                NotificationService.renewalResult(appName: app.name, success: false, detail: errorMessage)
-            }
-            // 失败弹窗还在/将弹：先弹窗，关了再红环
-            pendingFailureRings.insert(app.bundleID)
-        } else {
-            // 用户取消：不标红
-            renewResult[app.bundleID] = nil
+            return ok
         }
-        return ok
+
+        if pluginURLs == nil {
+            // anisette 一次性密码会过期，先刷新同一身份再向苹果拉描述文件
+            let accountKeyAtStart = currentAccountID
+            var current = await AccountService.refreshAnisette(
+                in: session, accountID: currentAccountID ?? appleID)
+            if currentAccountID == accountKeyAtStart { self.session = current }
+            for attempt in 1...2 {
+                do {
+                    let expiry = try await SigningService.renewProfilesOnly(
+                        bundleID: app.bundleID, session: current, team: team
+                    ) { [weak self] _, fraction in
+                        Task { @MainActor in self?.renewFraction = fraction }
+                    }
+                    if let expiry {
+                        await refreshApps()
+                        return finish(true, expiry: expiry)
+                    }
+                    break // 走不通，回退重签
+                } catch {
+                    // 会话失效刷新身份重试一次，其余错误直接报，不假装回退
+                    if attempt == 1, AccountService.isSessionExpired(error) {
+                        current = await AccountService.refreshAnisette(
+                            in: current, accountID: currentAccountID ?? appleID)
+                        if currentAccountID == accountKeyAtStart { self.session = current }
+                        continue
+                    }
+                    present(error: error)
+                    return finish(false)
+                }
+            }
+        }
+
+        // 回退：缓存 IPA 整包重签（改过包名的缓存按原包名前缀找回）
+        let ipa = SigningService.cachedIPA(bundleID: app.bundleID)
+            ?? SigningService.cachedBundleIDs().first { app.bundleID.hasPrefix($0 + ".") }
+                .flatMap { SigningService.cachedIPA(bundleID: $0) }
+        guard let ipa else {
+            errorMessage = "\(app.name) 不是当前账号签的（或证书已换），只换描述文件续不了，先导入一次它的 IPA 重签才能续"
+            return finish(false)
+        }
+        let ok = await signAndInstall(ipaURL: ipa, session: session, team: team, pluginURLs: pluginURLs)
+        return finish(ok)
     }
 
     /// 主页左滑删除：卸载 + 清缓存 IPA 一起做
@@ -952,22 +1009,26 @@ final class AppState {
         // 后面的应用被跳过/列表读失败覆盖，表现为一键后应用消失。
         // 4.3：一键含 Luna 本身（Luna 的 IPA 签名时已缓存、且跨账号共享，
         // 见 SigningService 共享缓存）；无缓存时 refresh 会标红环并提示导入。
-        let snapshot = installedApps.filter {
-            $0.isManagedByLuna && ($0.hasCachedIPA || $0.bundleID == Bundle.main.bundleIdentifier)
+        // 1.1 去重：多余 Luna 副本不参与一键续签，只签运行中的这个；
+        // 同一应用只出现一次。Luna 无缓存也进快照，续签时从内置源下载。
+        var seenKeys: Set<String> = []
+        let snapshot = installedApps.filter { app in
+            guard app.isManagedByLuna,
+                  app.hasCachedIPA || LunaIdentity.isRunningLuna(app.bundleID),
+                  !(LunaIdentity.isLuna(app.bundleID) && !LunaIdentity.isRunningLuna(app.bundleID))
+            else { return false }
+            let key = LunaIdentity.isLuna(app.bundleID) ? LunaIdentity.baseBundleID : app.bundleID
+            return seenKeys.insert(key).inserted
         }
         // 4.4：逐个收集失败，Luna 无缓存跳过单独提示，
         // 不让最后一个错误覆盖前面应用的失败原因。
         // 5.6：逐个续签不发单条通知，最后只发一条汇总；
         // 跳过不是失败，单独成行、标题不写失败。
         var failures: [String] = []
-        var notices: [String] = []
+        let notices: [String] = [] // 只换描述文件续签，无跳过提示
         var succeeded = 0
         for app in snapshot {
-            if app.bundleID == Bundle.main.bundleIdentifier,
-               SigningService.cachedIPA(bundleID: app.bundleID) == nil {
-                notices.append("已跳过 Luna：还没有缓存 IPA，先导入一次它的 IPA 才能续签自己")
-                continue
-            }
+            // 1.2：Luna 续签只换描述文件，无缓存也不跳过
             let ok = await refresh(app: app, notifyResult: false)
             if ok {
                 succeeded += 1
@@ -982,7 +1043,7 @@ final class AppState {
             if succeeded > 0 {
                 _ = await NotificationService.renewalSummary(
                     title: "续签成功",
-                    body: "一键续签完成，\(succeeded) 个应用已续签，7 天内有效。")
+                    body: "一键续签完成，\(succeeded) 个应用已续签。")
             }
             return nil
         }
@@ -1002,7 +1063,10 @@ final class AppState {
     func signAndInstall(ipaURL: URL, pluginURLs: [URL]? = nil) async -> Bool {
         guard let session, let team else { errorMessage = "先登录 Apple ID"; return false }
         // 4.8：新安装在主页出临时进度行（续签走 refresh 的环，不走这里）
-        installingName = ipaURL.deletingPathExtension().lastPathComponent
+        // 1.1：签 Luna 自己不出临时行，免得主页看起来两个 Luna
+        let isSelf = (try? SigningService.ipaInfo(at: ipaURL))
+            .map { LunaIdentity.isLuna($0.bundleID) } ?? false
+        installingName = isSelf ? nil : ipaURL.deletingPathExtension().lastPathComponent
         installingStage = "准备中…"; installingFraction = 0
         defer { installingName = nil }
         return await signAndInstall(ipaURL: ipaURL, session: session, team: team, pluginURLs: pluginURLs)

@@ -141,9 +141,15 @@ enum SigningService {
     static func cachedIPA(bundleID: String) -> URL? {
         let url = ipaCacheDir.appendingPathComponent("\(bundleID).ipa")
         if FileManager.default.fileExists(atPath: url.path) { return url }
-        if bundleID == Bundle.main.bundleIdentifier {
-            let shared = lunaSharedCacheDir.appendingPathComponent("\(bundleID).ipa")
-            if FileManager.default.fileExists(atPath: shared.path) { return shared }
+        // 1.1：Luna 基础包名/带后缀变体/正在运行的包名是同一个，
+        // 缓存按基础包名找，共享缓存也统一存基础包名那一份。
+        if LunaIdentity.isLuna(bundleID) {
+            let base = ipaCacheDir.appendingPathComponent("\(LunaIdentity.baseBundleID).ipa")
+            if FileManager.default.fileExists(atPath: base.path) { return base }
+            for name in [LunaIdentity.baseBundleID, bundleID, LunaIdentity.runningBundleID] {
+                let shared = lunaSharedCacheDir.appendingPathComponent("\(name).ipa")
+                if FileManager.default.fileExists(atPath: shared.path) { return shared }
+            }
         }
         return nil
     }
@@ -203,9 +209,10 @@ enum SigningService {
             try FileManager.default.copyItem(at: url, to: dest)
         }
         registerManaged(bundleID, accountID: accountID)
-        // Luna 本身再存一份共享缓存，供任意账号一键续签含 Luna
-        if bundleID == Bundle.main.bundleIdentifier {
-            let shared = lunaSharedCacheDir.appendingPathComponent("\(bundleID).ipa")
+        // Luna 本身再存一份共享缓存，供任意账号一键续签含 Luna；
+        // 1.1 统一按基础包名存，运行包名带后缀也找得到同一份。
+        if LunaIdentity.isLuna(bundleID) {
+            let shared = lunaSharedCacheDir.appendingPathComponent("\(LunaIdentity.baseBundleID).ipa")
             if url.standardizedFileURL.path != shared.standardizedFileURL.path {
                 try? FileManager.default.removeItem(at: shared)
                 try? FileManager.default.copyItem(at: url, to: shared)
@@ -313,7 +320,22 @@ enum SigningService {
         let appIDs = try await portal.fetchAppIDs(for: team, session: session)
         var effectiveBundleID = info.bundleID
         let appID: AppID
-        if let found = appIDs.first(where: { $0.bundleIdentifier == info.bundleID }) {
+        if LunaIdentity.isLuna(info.bundleID) {
+            // 1.1 自签去重：签 Luna 必须覆盖正在运行的这个 Luna，
+            // 包名强制等于运行包名。绝不走自动改包名——那会另装出
+            // 第二个 Luna（桌面两个、主页两行，Li 18:49 遇到的错乱）。
+            effectiveBundleID = LunaIdentity.runningBundleID
+            if let found = appIDs.first(where: { $0.bundleIdentifier == effectiveBundleID }) {
+                appID = found
+            } else {
+                do {
+                    appID = try await portal.addAppID(withName: info.name, bundleIdentifier: effectiveBundleID, team: team, session: session)
+                } catch let error where Self.isBundleIDUnavailable(error) {
+                    throw LunaError.message("Luna 的包名 \(effectiveBundleID) 已被别的账号占用，覆盖续签不了自己。已停止，没有另装第二个 Luna。换一个 Apple ID 登录再续签，或用电脑重装 Luna 后再试。")
+                }
+            }
+            DiagLog.step("Luna 自签", "覆盖运行中的 Luna：\(effectiveBundleID)")
+        } else if let found = appIDs.first(where: { $0.bundleIdentifier == info.bundleID }) {
             appID = found
         } else if let rewritten = appIDs.first(where: { $0.bundleIdentifier.hasPrefix(info.bundleID + ".") }) {
             // 之前已自动改过包名，沿用
@@ -411,6 +433,87 @@ enum SigningService {
             progress(stage, 0.6 + fraction * 0.4)
         }
         progress("完成", 1.0)
+    }
+
+    /// 1.2 只换描述文件续签（原理同 SideStore 的 Refresh，自己实现）：
+    /// 到期的是描述文件不是代码签名，证书没变时向苹果拉一份新的
+    /// 描述文件装进手机就续上了，不下载 IPA、不重签、不重装，
+    /// Luna 续自己也不需要缓存 IPA、不会另装出第二个。
+    /// 返回新描述文件到期日 = 续签成功且已回读校验；
+    /// 返回 nil = 这条路走不通（当前账号下没有这个 App ID，或
+    /// 证书已换/被吊销新旧对不上），调用方回退缓存 IPA 重签。
+    /// 苹果返回的到期日没延长、或装完回读不到新到期日，抛错
+    /// 明说未生效，绝不假报成功。网络/会话等真错误原样抛出。
+    static func renewProfilesOnly(bundleID: String, session: Session, team: Team,
+                                  progress: @escaping (String, Double) -> Void) async throws -> Date? {
+        let portal = DeveloperPortal.shared
+        progress("确认 App ID…", 0.2)
+        let appIDs = try await portal.fetchAppIDs(for: team, session: session)
+        // 主包 + 扩展（扩展包名在主包名后加后缀）；改过包名的应用
+        // 设备上就是改后的包名，精确匹配同样成立。
+        let targets = appIDs.filter {
+            $0.bundleIdentifier == bundleID || $0.bundleIdentifier.hasPrefix(bundleID + ".")
+        }
+        guard targets.contains(where: { $0.bundleIdentifier == bundleID }) else {
+            DiagLog.step("只换描述文件", "当前账号下没有 \(bundleID) 的 App ID，回退重签")
+            return nil
+        }
+        progress("下载新描述文件…", 0.45)
+        var profiles: [ProvisioningProfile] = []
+        for target in targets {
+            profiles.append(try await portal.downloadProvisioningProfile(
+                for: target, team: team, session: session))
+        }
+        guard let main = profiles.first(where: { $0.bundleIdentifier == bundleID }) else {
+            DiagLog.step("只换描述文件", "没下载到 \(bundleID) 的主描述文件，回退重签")
+            return nil
+        }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        DiagLog.step("只换描述文件", "新描述文件到期 \(fmt.string(from: main.expirationDate))")
+        // 证书比对：应用是旧证书签的，新描述文件里没有那张证书，
+        // 只换证装上应用也打不开，必须回退整包重签。
+        // 顺带记下手机上旧证到期日，装完回读校验要比对。
+        var oldExpiry: Date?
+        if let oldData = try? await DeviceService.installedProfileData(bundleID: bundleID),
+           let old = try? ProvisioningProfile(data: oldData) {
+            oldExpiry = old.expirationDate
+            DiagLog.step("只换描述文件", "手机上旧描述文件到期 \(fmt.string(from: old.expirationDate))")
+            let oldSerials = Set(old.certificates.map(\.serialNumber))
+            let newSerials = Set(main.certificates.map(\.serialNumber))
+            if !oldSerials.isEmpty, oldSerials.isDisjoint(with: newSerials) {
+                DiagLog.step("只换描述文件", "证书已换/被吊销，新旧对不上，回退重签")
+                return nil
+            }
+        }
+        // 苹果返回的到期日没有比旧证延长、且剩余不足 6 天半，
+        // 说明拿到的还是旧的那份，装了也不续命。重签走的是同一
+        // 份下载，回退也一样，直接明说未生效，不假报成功。
+        // （刚签完当天续签时新旧到期接近但剩余接近 7 天，不误报。）
+        if let oldExpiry, main.expirationDate <= oldExpiry.addingTimeInterval(60),
+           main.expirationDate.timeIntervalSinceNow < 6.5 * 86400 {
+            DiagLog.fail("只换描述文件续签", "苹果返回的到期日未延长（仍为 \(fmt.string(from: main.expirationDate))）")
+            throw LunaError.message("续签未生效：苹果返回的描述文件到期日没有延长，仍为 \(fmt.string(from: main.expirationDate))。稍后再试，或导入 IPA 重签。")
+        }
+        progress("安装新描述文件…", 0.75)
+        try await DeviceService.installProfiles(profiles.map(\.data))
+        // 装完回读校验：手机上最晚到期日必须达到新证到期日，
+        // 读不到/没延长就明说未确认，不报成功。
+        progress("校验新到期日…", 0.9)
+        var readbackExpiry: Date?
+        if let data = try? await DeviceService.installedProfileData(bundleID: bundleID),
+           let installed = try? ProvisioningProfile(data: data) {
+            readbackExpiry = installed.expirationDate
+        }
+        guard let readbackExpiry,
+              readbackExpiry >= main.expirationDate.addingTimeInterval(-120) else {
+            let seen = readbackExpiry.map { fmt.string(from: $0) } ?? "读不到"
+            DiagLog.fail("只换描述文件续签", "回读到期日 \(seen)，新证到期 \(fmt.string(from: main.expirationDate))，未确认生效")
+            throw LunaError.message("续签未确认生效：新描述文件已安装，但回读到期日为 \(seen)，没有延长到 \(fmt.string(from: main.expirationDate))。开热点再点一次续签，或导入 IPA 重签。")
+        }
+        progress("完成", 1.0)
+        DiagLog.ok("只换描述文件续签", "\(bundleID)，\(profiles.count) 份，未重装应用，回读到期 \(fmt.string(from: readbackExpiry))")
+        return readbackExpiry
     }
 
     /// 包名被占用判定：SideSign 的 bundleIdentifierUnavailable，

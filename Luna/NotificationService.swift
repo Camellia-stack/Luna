@@ -37,9 +37,16 @@ enum NotificationService {
     }
 
     /// 单个应用续签结果（主页单点续签用；一键续签走 renewalSummary 只发一条汇总）。
-    static func renewalResult(appName: String, success: Bool, detail: String?) {
+    static func renewalResult(appName: String, success: Bool, detail: String?, expiry: Date? = nil) {
         let title = success ? "续签成功" : "续签失败"
-        let body = success ? "\(appName) 已续签，7 天内有效。"
+        // 成功文案带回读校验过的真实到期日，不再写死「7 天」
+        let expiryText: String = {
+            guard let expiry else { return "" }
+            let fmt = DateFormatter()
+            fmt.dateFormat = "M月d日 HH:mm"
+            return "，到期 \(fmt.string(from: expiry))"
+        }()
+        let body = success ? "\(appName) 已续签\(expiryText)。"
                            : "\(appName)：\(detail ?? "续签失败")"
         Task { _ = await sendRenewal(title: title, body: body) }
     }
