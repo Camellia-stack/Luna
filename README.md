@@ -1,6 +1,8 @@
 # Luna
 
-iOS 签名 / 续签工具：直连免 Wi-Fi 续签、导入 IPA、应用源、证书互通、JIT 与插件注入。
+![iOS 26.5+](https://img.shields.io/badge/iOS-26.5%2B-blue) ![SwiftUI Liquid Glass](https://img.shields.io/badge/SwiftUI-Liquid%20Glass-orange) ![version 1.0](https://img.shields.io/badge/version-1.0-green)
+
+iOS 签名与续签工具：直连免 Wi-Fi 续签、导入 IPA、应用源、证书互通、JIT 与插件注入。
 
 版本 1.0（build 1）。
 
